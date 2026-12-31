@@ -1,6 +1,6 @@
 {
   "name": "dshm-swipe-close",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "双向侧边栏手势 · Swipe to open and close both sidebars",
   "private": true,
   "type": "module",
@@ -8,6 +8,6 @@
   "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {
     "bundle": {"patch":"./cordis.patch.yml"},
-    "client": {"platform":"web", "immediately":true, "inject":["@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar-right"]}
+    "client": {"platform":"web", "immediately":true, "inject":["@deepseek-ai/dsh-client-ui-slots"]}
   }
 }
