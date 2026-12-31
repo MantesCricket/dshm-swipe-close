@@ -105,7 +105,9 @@ window.__ModuleLoader__.load({
         session = region?.getAttribute('data-conversation-session');
         if (!session || activePanel(frame, session)?.matches(RIGHT)) return;
       }
-      if (!region || (modal && modal !== region) || scrollsHorizontally(el, region)) return;
+      // Check scroll ownership at contact and axis lock. Don't remeasure the
+      // entire ancestor chain at lift after we've already taken this drag.
+      if (!region || (modal && modal !== region) || (!first?.width && scrollsHorizontally(el, region))) return;
       const control = el.closest('button,[role="button"],a[href],[aria-haspopup="menu"]');
       if (control && !(kind === 'left' && el.closest('[data-sidebar-scrollport]')) &&
           !(kind === 'chat' && control.matches('[data-disclosure-row]')) &&
@@ -113,43 +115,57 @@ window.__ModuleLoader__.load({
       return {kind, region, session, frame, control};
     }
 
-    function press(root, selector, before) {
-      const button = Array.from(root.querySelectorAll(selector)).find(b =>
-        !b.disabled && !b.closest('[hidden],[inert]') && b.getClientRects().length);
+    function press(root, selector, before, send) {
+      const available = b => !b.disabled && !b.closest('[hidden],[inert]') && b.getClientRects().length;
+      const button = Array.from(root.querySelectorAll(selector)).find(available);
       if (!button) return false;
-      before?.();
-      button.click();
-      return true;
+      function click() {
+        before?.();
+        button.click();
+        return true;
+      }
+      if (!send) return click();
+      return send(() => button.isConnected && root.contains(button) && button.matches(selector) && !!available(button) && click());
     }
 
     // The shell can open the left drawer outside DOM propagation. Never toggle
     // an already-open drawer again, or let a canceled flick open it instead.
-    function perform(cmd, {frame, region, session, kind}, commit, before, gate) {
+    function perform(cmd, {frame, region, session, kind}, commit, before, gate, send) {
       const leftOpen = () => !frame.hasAttribute('data-sidebar-collapsed');
       const dismiss = () => cmd === 'closeRight' ? gate.reconcile(frame) :
-        press(frame, LEFT + ' button[data-sidebar-toggle]', cmd === 'closeLeft' ? before : undefined);
+        press(frame, LEFT + ' button[data-sidebar-toggle]', cmd === 'closeLeft' ? before : undefined,
+          cmd === 'closeLeft' ? send : undefined);
       if (cmd === 'closeLeft') return !commit || !leftOpen() || dismiss();
-      if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]', before);
+      if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]', before, send);
       if (cmd === 'openLeft' && commit) {
         if (gate.blocks(frame)) return false;
-        if (!leftOpen()) return press(frame, 'button[data-sidebar-opener]', before);
+        if (!leftOpen()) return press(frame, 'button[data-sidebar-opener]', before, click => send(() => {
+          if (gate.blocks(frame)) return false;
+          if (!leftOpen()) return click();
+          before(); // The shell won the race while the first frame was painting.
+          return true;
+        }));
         before(); // The native swipe already opened it.
         return true;
       }
 
-      const settle = closeSequence(dismiss, () => press(region, 'button[data-sidebar-right-toggle]', before));
+      const settle = closeSequence(dismiss, () => press(region, 'button[data-sidebar-right-toggle]', before, send));
       function reconcile() {
         if (!frame.isConnected || !region.isConnected || !frame.matches('[data-sidebar-drawer]') ||
             region.closest('[hidden]') || region.getAttribute(kind === 'chat' ? 'data-conversation-session' :
-              'data-sidebar-right-session') !== session) return dispose();
-        settle(leftOpen(), commit && cmd === 'closeRight' && region.matches(RIGHT));
+              'data-sidebar-right-session') !== session) { dispose(); return false; }
+        // Waiting for the left drawer to clear is not the same as failing
+        // to find a right close control. Never retry a failed user action.
+        if (settle(leftOpen(), commit && cmd === 'closeRight' && region.matches(RIGHT)) === false) {
+          dispose();
+          return false;
+        }
       }
       const observer = new MutationObserver(reconcile);
       observer.observe(frame, {attributeFilter:['data-sidebar-collapsed','data-sidebar-drawer']});
       const timer = window.setTimeout(dispose, 320);
       function dispose() { observer.disconnect(); window.clearTimeout(timer); }
-      reconcile();
-      return dispose;
+      return reconcile() === false ? false : dispose;
     }
 
     function closeSequence(dismissLeft, closeRight) {
@@ -157,7 +173,10 @@ window.__ModuleLoader__.load({
       return (leftOpen, rightOpen) => {
         if (leftOpen) {
           if (!dismissed) dismissed = dismissLeft();
-        } else if (!closed && rightOpen) closed = closeRight();
+        } else if (!closed && rightOpen) {
+          closed = closeRight();
+          return closed;
+        }
       };
     }
 
@@ -197,16 +216,21 @@ window.__ModuleLoader__.load({
       return {x:(left ? -1 : 1) * width * (1 - visible), opacity:visible * (left ? 1 : 0.6)};
     }
 
-    // Distance sets the duration. Carry speed towards the destination into
-    // the first tangent, but never let a fast flick consume the whole slide.
+    // Preserve the release velocity by moving the first control point in
+    // time, not just in distance. Keep the long tail and stop at zero speed.
     function glide(width, from, commit, speed, reduced) {
       const end = Number(commit), remaining = Math.abs(end - from);
       if (reduced || !remaining) return {end, ms:0};
       const ms = Math.round(100 + 180 * Math.sqrt(remaining));
       const forward = commit ? speed : -speed;
-      const slope = Math.max(0.45, Math.min(1.92, forward * ms / (width * remaining)));
-      // Linear time axis, bounded starting velocity and zero velocity at rest.
-      return {end, ms, curve:`cubic-bezier(0.333333,${slope / 3},0.666667,1)`};
+      const slope = Math.max(0.45, Math.min(8, Math.min(5, forward) * ms / (width * remaining)));
+      const y = Math.min(0.63, slope / 3);
+      // Skip the stationary CSS sample, then compensate for the deceleration
+      // already spent at that first visible sample, especially on short runs.
+      const lead = forward > 0 ? Math.min(8, 0.07 * ms / Math.max(1, slope)) : 0;
+      const boost = Math.min(0.32, Math.max(0, (slope - 1.5) * 0.08));
+      const x1 = (1 - boost) * y / slope, x2 = 2 / 3 - 0.4 * boost;
+      return {end, ms, lead, curve:`cubic-bezier(${x1},${y},${x2},1)`};
     }
 
     function dragMotion(width, reduced, paint, settle, request, drop, origin = 0) {
@@ -226,12 +250,8 @@ window.__ModuleLoader__.load({
       function finish(commit, speed) {
         stop();
         const plan = glide(width, drawn ?? origin, commit, speed, reduced);
-        if (drawn !== undefined || !plan.ms) return settle(plan);
-        // A flick may start and finish between two paints. Let the pinned
-        // origin reach a frame before changing the CSS transition target.
-        raf = request(() => {
-          raf = request(() => { raf = undefined; settle(plan); });
-        });
+        settle(plan, drawn === undefined);
+        return plan.ms > 0;
       }
       return {move, finish, stop};
     }
@@ -295,18 +315,20 @@ window.__ModuleLoader__.load({
       for (const node of [frame, region, panel, sessionRoot]) if (node) {
         watch.observe(node, {attributeFilter:['hidden','data-sidebar-drawer','data-sidebar-right-session','data-conversation-session']});
       }
-      function transition(node, key, ms, curve) {
+      function transition(node, key, ms, curve, lead = 0) {
         set(node, 'transition-property', ms ? key : 'none');
         if (!ms) return;
         set(node, 'transition-duration', ms + 'ms');
-        set(node, 'transition-delay', '0s');
+        set(node, 'transition-delay', -lead + 'ms');
         set(node, 'transition-timing-function', curve);
       }
       for (const cell of cells) {
         transition(cell, 'transform', 0);
+        if (!reduced) set(cell, 'will-change', 'transform');
         set(cell, 'visibility', 'visible');
       }
       transition(mask, 'opacity', 0);
+      if (!reduced) set(mask, 'will-change', 'opacity');
       if (!left) {
         set(mask, 'z-index', panel.matches('[data-sidebar-right-panel="fullscreen"]') ? '39' : '9');
         set(mask, 'pointer-events', 'none');
@@ -352,27 +374,26 @@ window.__ModuleLoader__.load({
         cold.restore();
         restore();
       }
-      function settle({end, ms, curve}) {
+      function settle({end, ms, curve, lead}, unpainted) {
         if (disposed) return;
-        // The last frame already supplies the start value. No layout flush
-        // or unanimated write of the final touch coordinate on release.
+        // A contact shorter than a frame still needs a resolved start style.
+        // Read only on that path, instead of holding the slide for two rAFs.
+        if (unpainted && ms) void getComputedStyle(cells[0]).transform;
         // The host clears its opening flag on transitionend. An identity
         // transform needs only a bookkeeping transition after a full drag.
         if (!ms && end && cmd === 'openRight' && !reduced) { ms = 1; curve = 'linear'; }
         if (ms) cells[0].addEventListener('transitionend', ended);
-        for (const cell of cells) transition(cell, 'transform', ms, curve);
-        transition(mask, 'opacity', ms, curve);
+        for (const cell of cells) transition(cell, 'transform', ms, curve, lead);
+        transition(mask, 'opacity', ms, curve, lead);
         paint(end, true);
         clearTimeout(timer);
         timer = setTimeout(dispose, ms ? ms + 120 : 50);
       }
       function finish(commit, speed) {
         if (disposed) return;
-        if (commit) cold.restore();
-        timer = setTimeout(dispose, 600); // Also cover suspended frame callbacks.
-        motion.finish(commit, speed);
+        return motion.finish(commit, speed);
       }
-      return {width, move:motion.move, finish, dispose, handoff};
+      return {width, move:motion.move, finish, dispose, handoff, reveal:cold.restore};
     }
 
     // HarmonyOS Back hides the keyboard but can leave the editable focused.
@@ -412,8 +433,27 @@ window.__ModuleLoader__.load({
     }
 
     function bind(surface, locateTarget, performAction, createPreview, focus, fromTap, gate, getFrame, getOpener) {
-      let start, view, sliding, release, clickGuard;
+      let start, view, sliding, release, clickGuard, pending;
       let viewportWidth = surface.innerWidth;
+      // Queue only a validated navigation, never a correction or a preview.
+      // The task after rAF lets the compositor receive the slide before the
+      // shell changes focus, mounts content and updates its column layout.
+      function afterPaint(run) {
+        let task;
+        const frame = surface.requestAnimationFrame(() => { task = surface.setTimeout(flush, 0); });
+        const fallback = surface.setTimeout(flush, 80);
+        function clear() {
+          if (pending !== flush) return false;
+          pending = undefined;
+          surface.cancelAnimationFrame(frame);
+          surface.clearTimeout(task);
+          surface.clearTimeout(fallback);
+          return true;
+        }
+        function flush() { if (clear()) run(); }
+        flush.cancel = clear;
+        pending = flush;
+      }
       function resetContact() {
         start = undefined;
         clickGuard = undefined;
@@ -423,6 +463,7 @@ window.__ModuleLoader__.load({
         release = undefined;
       }
       function stopSlide() {
+        pending?.cancel();
         sliding?.dispose?.();
         sliding = undefined;
       }
@@ -442,7 +483,29 @@ window.__ModuleLoader__.load({
       function current(first) {
         if (!first.region.isConnected) return false;
         const hit = locateTarget(first.el, first);
-        return hit?.region === first.region && hit.kind === first.kind && hit.session === first.session;
+        return hit?.region === first.region && hit.frame === first.frame && hit.kind === first.kind && hit.session === first.session;
+      }
+      function releaseDrag(g) {
+        const commit = completes(g), slide = view;
+        sliding = slide;
+        view = undefined;
+        let launched = false, preparing = true;
+        function send(click) {
+          // A late close reconciliation is already outside the lift task.
+          if (!preparing || !commit || !slide?.finish) return click();
+          launched = true;
+          if (!slide.finish(true, g.speed)) return click();
+          afterPaint(() => {
+            if (sliding !== slide) return;
+            if (!current(g) || !click()) { cancel(); return; }
+            slide.reveal?.();
+          });
+          return true;
+        }
+        release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame), gate, send);
+        preparing = false;
+        if (!launched) slide?.finish?.(commit && release !== false, g.speed);
+        if (commit && !pending && release !== false) slide?.reveal?.();
       }
       function track(e, point, id, final) {
         if (!start) return;
@@ -473,11 +536,7 @@ window.__ModuleLoader__.load({
         // Some pointer-only engines still synthesize a click after a drag.
         // Never consume keyboard clicks, our own dispatch or a new contact.
         clickGuard = {origin:g.control || g.el, until:e.timeStamp + 350};
-        const commit = completes(g);
-        release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame), gate);
-        sliding = view;
-        view = undefined;
-        sliding?.finish?.(commit && release !== false, g.speed);
+        releaseDrag(g);
       }
       function touch(e, final) {
         if (start?.source !== 'touch') return;
@@ -515,6 +574,8 @@ window.__ModuleLoader__.load({
         },
         compositionstart:focus.reset,
         pointerdown(e) {
+          // A fresh contact must see the committed owner, even inside one frame.
+          pending?.();
           focus.reset();
           if (e.pointerType !== 'touch') gate.reset();
           if (e.pointerType !== 'touch' || !e.isPrimary) return resetContact();
@@ -524,6 +585,7 @@ window.__ModuleLoader__.load({
         pointerup(e) { if (start?.source === 'pointer') track(e, e, e.pointerId, true); },
         pointercancel() { if (start?.source === 'pointer') resetContact(); },
         touchstart(e) {
+          pending?.();
           focus.reset();
           if (e.touches.length !== 1) return resetContact();
           begin(e, e.touches[0], 'touch', e.touches[0].identifier);
@@ -561,7 +623,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.2.3'
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2.4'
         }, SwipeBridge));
       }
     };
