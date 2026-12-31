@@ -1,13 +1,13 @@
 {
   "name": "dshm-swipe-close",
-  "version": "1.0.0",
-  "description": "左滑收起侧边栏 · Swipe left to close the navigation drawer",
+  "version": "2.0.0",
+  "description": "双向侧边栏手势 · Swipe to open and close both sidebars",
   "private": true,
   "type": "module",
   "exports": {".":"./index.js", "./client":"./client.js", "./locale/*.json":"./locale/*.json", "./icon":"./icon.svg"},
   "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
   "dsh": {
     "bundle": {"patch":"./cordis.patch.yml"},
-    "client": {"platform":"web", "immediately":true, "inject":["@deepseek-ai/dsh-client-ui-layout"]}
+    "client": {"platform":"web", "immediately":true, "inject":["@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-client-ui-sidebar-right"]}
   }
 }

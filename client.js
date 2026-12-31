@@ -1,53 +1,121 @@
 window.__ModuleLoader__.load({
   id: 'dshm-swipe-close',
   factory() {
-    const OPEN = '[data-sidebar-drawer]:not([data-sidebar-collapsed])';
-    const REGION = '[data-shortcut-modal="sidebar"][aria-modal="true"], [data-sidebar-mask]';
-    const SKIP = 'input,textarea,select,[contenteditable]:not([contenteditable="false"]),[role="textbox"],[role="slider"],[role="menu"],[role="listbox"],video,canvas,[inert]';
+    const LEFT = '[data-shortcut-modal="sidebar"][aria-modal="true"], [data-sidebar-mask]';
+    const RIGHT = '[data-sidebar-right-panel][data-sidebar-right-open]';
+    const CHAT = '[data-conversation-content][data-conversation-session]';
+    const SKIP = [
+      'input','textarea','select','[contenteditable]:not([contenteditable="false"])',
+      '[role="textbox"]','[role="slider"]','[role="menu"]','[role="listbox"]',
+      '[inert]','[data-composer-seat]','[data-message-attachments]','[data-conversation-tabs]',
+      '[data-sidebar-terminal]','[data-terminal-input]','[data-conversation-variant="embedded"]',
+      'iframe','object','embed','canvas','video','audio','img','picture','pre','table',
+      '[data-document-zoom-mode]','[data-document-preview]','[data-textpreview-state]',
+      '.xterm','.cm-editor','.monaco-editor','[role="separator"]','[role="tab"]'
+    ].join(',');
 
-    function activeRegion(el) {
-      const region = el?.closest?.(REGION);
-      if (!region?.closest(OPEN) || el.closest(SKIP) || el.isContentEditable) return null;
-      const modal = el.closest('[role="dialog"], [aria-modal="true"]');
-      if (modal && modal !== region) return null;
+    function scrollsHorizontally(el, region) {
       for (let p = el; p && p !== region; p = p.parentElement) {
-        if (p.scrollWidth > p.clientWidth + 2 && /^(auto|scroll)$/.test(getComputedStyle(p).overflowX)) return null;
+        if (p.scrollWidth > p.clientWidth + 2 && /^(auto|scroll|overlay)$/.test(getComputedStyle(p).overflowX)) return true;
       }
-      return region;
+      return false;
     }
 
-    // Never cancel a scroll. Once the first deliberate motion goes vertical
-    // or rightward, the rest of that touch cannot close the drawer.
-    function bind(surface, regionFor, close) {
-      let start;
-      function cancel() { start = undefined; }
+    // Only the narrow drawer layout. A collapsed mobile right panel still
+    // occupies the DOM, so use the service state, not its column width.
+    function locate(el, right) {
+      const frame = el?.closest?.('[data-sidebar-drawer]');
+      if (!frame || el.closest(SKIP) || el.isContentEditable || window.getSelection()?.isCollapsed === false) return;
+      const modal = el.closest('[role="dialog"], [aria-modal="true"]');
+      const leftOpen = !frame.hasAttribute('data-sidebar-collapsed');
+      let kind, region, session;
+      if (leftOpen) {
+        kind = 'left'; region = el.closest(LEFT);
+      } else {
+        session = right.mounted.getSnapshot();
+        if (!session) return;
+        // The session can be current before its panel store is ready.
+        if (right.commandTarget && right.commandTarget(null)?.sessionId !== session) return;
+        if (right.isExpanded()) {
+          kind = 'right'; region = el.closest(RIGHT);
+          if (region?.getAttribute('data-sidebar-right-session') !== session) return;
+        } else {
+          kind = 'chat'; region = el.closest(CHAT);
+          if (region?.getAttribute('data-conversation-session') !== session || el.closest('[data-rightbar-col]')) return;
+        }
+      }
+      if (!region || (modal && modal !== region) || scrollsHorizontally(el, region)) return;
+      return {kind, region, session};
+    }
+
+    function action(kind, dx) {
+      if (kind === 'chat') return dx > 0 ? 'openLeft' : 'openRight';
+      if (kind === 'left' && dx < 0) return 'closeLeft';
+      if (kind === 'right' && dx > 0) return 'closeRight';
+    }
+
+    function perform(ctx, command) {
+      const right = ctx.sidebarRight;
+      if (command === 'closeLeft' || command === 'openLeft') ctx.layout.toggleSidebar();
+      else if (right.isExpanded() === (command === 'closeRight')) right.toggleExpanded();
+    }
+
+    function bind(surface, locateTarget, performAction) {
+      let start, pending;
+      function cancel() {
+        start = undefined;
+        if (pending !== undefined) surface.clearTimeout(pending);
+        pending = undefined;
+      }
       function begin(e) {
         cancel();
-        if (e.touches.length !== 1) return;
-        const region = regionFor(e.target);
-        if (!region) return;
+        if (e.touches.length !== 1 || e.defaultPrevented) return;
         const t = e.touches[0];
-        start = { region, id:t.identifier, x:t.clientX, y:t.clientY, time:e.timeStamp };
+        if (t.clientX < 24 || t.clientX > surface.innerWidth - 24) return;
+        const hit = locateTarget(e.target);
+        if (hit) start = {...hit, el:e.target, id:t.identifier, x:t.clientX, y:t.clientY, time:e.timeStamp};
       }
       function track(t, time, final) {
         if (!start || !t || t.identifier !== start.id) return cancel();
-        const dx = start.x - t.clientX, dy = Math.abs(t.clientY - start.y);
-        if (time - start.time > 900 || dx < -12 || (dy >= 12 && dy >= dx)) return cancel();
-        return final && dx >= 56 && dx >= dy * 1.6;
+        const dx = t.clientX - start.x, ax = Math.abs(dx), ay = Math.abs(t.clientY - start.y);
+        if (time - start.time > 900 || (ay >= 12 && ay >= ax)) return cancel();
+        if (ax >= 12) {
+          const dir = Math.sign(dx);
+          if (start.dir && start.dir !== dir) return cancel();
+          start.dir = dir;
+        }
+        if (final && ax >= (start.kind === 'chat' ? 68 : 56) && ax >= ay * 1.6) return action(start.kind, dx);
       }
       function move(e) {
-        if (e.touches.length !== 1) return cancel();
+        if (!start) return;
+        if (e.defaultPrevented || e.touches.length !== 1) return cancel();
         track(e.touches[0], e.timeStamp, false);
       }
-      function end(e) {
-        const first = start;
-        const ok = first && !e.touches.length && track(e.changedTouches[0], e.timeStamp, true);
-        cancel();
-        if (!ok || !first.region.isConnected || regionFor(e.target) !== first.region) return;
-        if (e.cancelable) e.preventDefault();
-        close();
+      function current(first) {
+        if (!first.region.isConnected) return false;
+        const hit = locateTarget(first.el);
+        return hit?.region === first.region && hit.kind === first.kind && hit.session === first.session;
       }
-      const handlers = {touchstart:begin, touchmove:move, touchend:end, touchcancel:cancel, contextmenu:cancel, blur:e => { if (e.target === surface) cancel(); }, pagehide:cancel};
+      function end(e) {
+        if (!start) return;
+        const first = start;
+        const cmd = !e.defaultPrevented && !e.touches.length && track(e.changedTouches[0], e.timeStamp, true);
+        start = undefined;
+        if (!cmd || !current(first)) return;
+        // Preserve the native right swipe. Do not toggle a second time if
+        // the shell already opened the drawer or navigation changed.
+        if (cmd === 'openLeft') {
+          pending = surface.setTimeout(() => {
+            pending = undefined;
+            if (!e.defaultPrevented && current(first)) performAction(cmd);
+          }, 120);
+          return;
+        }
+        if (e.cancelable) e.preventDefault();
+        performAction(cmd);
+      }
+      const handlers = {touchstart:begin, touchmove:move, touchend:end, touchcancel:cancel,
+        contextmenu:cancel, blur:e => { if (e.target === surface) cancel(); }, pagehide:cancel, resize:cancel};
       for (const [name, fn] of Object.entries(handlers)) {
         surface.addEventListener(name, fn, {capture:true, passive:name !== 'touchend'});
       }
@@ -57,9 +125,9 @@ window.__ModuleLoader__.load({
       };
     }
     return {
-      inject: ['layout'],
+      inject: ['layout', 'sidebarRight'],
       apply(ctx) {
-        ctx.effect(() => bind(window, activeRegion, () => ctx.layout.toggleSidebar()));
+        ctx.effect(() => bind(window, el => locate(el, ctx.sidebarRight), cmd => perform(ctx, cmd)));
       }
     };
   }
