@@ -60,24 +60,29 @@ window.__ModuleLoader__.load({
       return {kind, region, session, frame, control};
     }
 
-    function press(root, selector) {
+    function press(root, selector, before) {
       const button = Array.from(root.querySelectorAll(selector)).find(b =>
         !b.disabled && !b.closest('[hidden],[inert]') && b.getClientRects().length);
       if (!button) return false;
+      before?.();
       button.click();
       return true;
     }
 
     // The shell can open the left drawer outside DOM propagation. Never toggle
     // an already-open drawer again, or let a canceled flick open it instead.
-    function perform(cmd, {frame, region, session, kind}, commit) {
+    function perform(cmd, {frame, region, session, kind}, commit, before) {
       const leftOpen = () => !frame.hasAttribute('data-sidebar-collapsed');
-      const dismiss = () => press(frame, LEFT + ' button[data-sidebar-toggle]');
+      const dismiss = () => press(frame, LEFT + ' button[data-sidebar-toggle]', cmd === 'closeLeft' ? before : undefined);
       if (cmd === 'closeLeft') return !commit || !leftOpen() || dismiss();
-      if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]');
-      if (cmd === 'openLeft' && commit) return leftOpen() || press(frame, 'button[data-sidebar-opener]');
+      if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]', before);
+      if (cmd === 'openLeft' && commit) {
+        if (!leftOpen()) return press(frame, 'button[data-sidebar-opener]', before);
+        before(); // The native swipe already opened it.
+        return true;
+      }
 
-      const settle = closeSequence(dismiss, () => press(region, 'button[data-sidebar-right-toggle]'));
+      const settle = closeSequence(dismiss, () => press(region, 'button[data-sidebar-right-toggle]', before));
       function reconcile() {
         if (!frame.isConnected || !region.isConnected || !frame.matches('[data-sidebar-drawer]') ||
             region.closest('[hidden]') || region.getAttribute(kind === 'chat' ? 'data-conversation-session' :
@@ -255,7 +260,43 @@ window.__ModuleLoader__.load({
       return {width, move, finish, dispose};
     }
 
-    function bind(surface, locateTarget, performAction, createPreview) {
+    // HarmonyOS Back hides the keyboard but can leave the editable focused.
+    // Programmatic button clicks don't move focus like a physical tap does.
+    function dismissComposer(frame) {
+      const input = frame.ownerDocument.activeElement;
+      if (!input?.matches('[data-composer-seat] [data-composer-card] [data-composer-input]') ||
+          input.closest('[data-sidebar-drawer]') !== frame ||
+          input.closest('[data-rightbar-col],[data-conversation-variant="embedded"],[role="dialog"]')) return;
+      input.blur();
+    }
+
+    function navigationFrame(target) {
+      const frame = target?.closest?.('[data-sidebar-drawer]');
+      if (!frame) return;
+      if (target.closest('[data-sidebar-opener],[data-sidebar-toggle],[data-sidebar-mask],'+
+          '[data-sidebar-right-expand],[data-sidebar-right-toggle]')) return frame;
+      if (target.closest(LEFT + ' [data-sidebar-scrollport] [data-row-key^="session:"]') &&
+          !target.closest('button,a,input,textarea,[contenteditable],[role="button"]')) return frame;
+    }
+
+    // Limit delayed focus restoration to one navigation. A fresh interaction
+    // always wins, even if the user taps the editor during the animation.
+    function navigationFocus(now, dismiss) {
+      let frame, until;
+      function reset() { frame = undefined; }
+      function check() {
+        if (!frame || now() >= until) return reset();
+        dismiss(frame);
+      }
+      function navigate(owner) {
+        frame = owner;
+        until = now() + 360;
+        check();
+      }
+      return {navigate, check, reset};
+    }
+
+    function bind(surface, locateTarget, performAction, createPreview, focus, fromTap) {
       let start, view, release, clickGuard;
       function cancel() {
         start = undefined;
@@ -305,7 +346,7 @@ window.__ModuleLoader__.load({
           // Never consume keyboard clicks, our own dispatch or a new contact.
           clickGuard = {origin:g.control || g.el, until:e.timeStamp + 350};
           const commit = completes(g);
-          release = performAction(g.cmd, g, commit);
+          release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame));
           view?.finish?.(commit && release !== false, g.speed);
         }
       }
@@ -319,13 +360,22 @@ window.__ModuleLoader__.load({
       // it owns the sequence, including after the browser sends pointercancel.
       const handlers = {
         click(e) {
-          if (!clickGuard || !e.isTrusted || !e.detail || e.timeStamp > clickGuard.until ||
-              !clickGuard.origin.contains(e.target)) return;
-          clickGuard = undefined;
-          if (e.cancelable) e.preventDefault();
-          e.stopImmediatePropagation();
+          if (!e.isTrusted || !e.detail) return;
+          if (clickGuard && e.timeStamp <= clickGuard.until && clickGuard.origin.contains(e.target)) {
+            clickGuard = undefined;
+            if (e.cancelable) e.preventDefault();
+            e.stopImmediatePropagation();
+            return;
+          }
+          const owner = fromTap?.(e.target);
+          if (owner && !e.defaultPrevented) focus.navigate(owner);
         },
+        focusin(e) {
+          if (e.target?.matches?.('[data-composer-input]')) queueMicrotask(focus.check);
+        },
+        compositionstart:focus.reset,
         pointerdown(e) {
+          focus.reset();
           if (e.pointerType !== 'touch' || !e.isPrimary) return cancel();
           if (start?.source !== 'touch') begin(e, e, 'pointer', e.pointerId);
         },
@@ -333,30 +383,34 @@ window.__ModuleLoader__.load({
         pointerup(e) { if (start?.source === 'pointer') track(e, e, e.pointerId, true); },
         pointercancel() { if (start?.source === 'pointer') cancel(); },
         touchstart(e) {
+          focus.reset();
           if (e.touches.length !== 1) return cancel();
           begin(e, e.touches[0], 'touch', e.touches[0].identifier);
         },
         touchmove:e => touch(e, false), touchend:e => touch(e, true), touchcancel:cancel,
-        contextmenu:cancel, blur:e => { if (e.target === surface) cancel(); }, pagehide:cancel,
-        resize:cancel, keydown:cancel
+        contextmenu:cancel, blur:e => { if (e.target === surface) { focus.reset(); cancel(); } },
+        pagehide() { focus.reset(); cancel(); },
+        resize:cancel, keydown() { focus.reset(); cancel(); }
       };
       for (const [name, fn] of Object.entries(handlers)) {
         surface.addEventListener(name, fn, {capture:true, passive:!/move$|end$|up$|^click$/.test(name)});
       }
       return () => {
+        focus.reset();
         cancel();
         for (const [name, fn] of Object.entries(handlers)) surface.removeEventListener(name, fn, true);
       };
     }
     function SwipeBridge() {
-      useEffect(() => bind(window, locate, perform, preview), []);
+      useEffect(() => bind(window, locate, perform, preview,
+        navigationFocus(() => performance.now(), dismissComposer), navigationFrame), []);
       return null;
     }
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.2'
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2.1'
         }, SwipeBridge));
       }
     };

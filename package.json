@@ -1,6 +1,6 @@
 {
   "name": "dshm-swipe-close",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "双向侧边栏手势 · 跟手拖动与回弹 · Drag either sidebar to open or close",
   "private": true,
   "type": "module",
