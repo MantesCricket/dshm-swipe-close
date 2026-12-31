@@ -10,7 +10,8 @@ window.__ModuleLoader__.load({
       '[role="textbox"]','[role="slider"]','[role="menu"]','[role="menuitem"]','[role="listbox"]',
       '[hidden]','[data-composer-seat]','[data-message-attachments]','[data-conversation-tabs]',
       '[data-sidebar-terminal]','[data-terminal-input]','[data-conversation-variant="embedded"]',
-      'iframe','object','embed','canvas','video','audio','img','picture','pre','table',
+      'iframe','object','embed','canvas','video','audio','img','picture','pre','code','table',
+      '[data-dockkit-float]','[data-dockkit-divider]','[draggable="true"]:not([data-sidebar-scrollport] *)',
       '[data-document-zoom-mode]','[data-document-preview]','[data-textpreview-state]',
       '.xterm','.cm-editor','.monaco-editor','[role="separator"]','[role="tab"]'
     ].join(',');
@@ -20,6 +21,11 @@ window.__ModuleLoader__.load({
         if (p.scrollWidth > p.clientWidth + 2 && /^(auto|scroll|overlay)$/.test(getComputedStyle(p).overflowX)) return true;
       }
       return false;
+    }
+
+    function activePanel(frame, session) {
+      return Array.from(frame.querySelectorAll('[data-sidebar-right-panel]')).find(p =>
+        !p.closest('[hidden]') && p.getAttribute('data-sidebar-right-session') === session);
     }
 
     function locate(el, first) {
@@ -33,7 +39,7 @@ window.__ModuleLoader__.load({
       let kind, region, session;
       // A native right swipe can raise the drawer over the very panel we
       // started on. Only that already-tracked gesture can finish underneath.
-      const covered = leftOpen && panel && first?.kind === 'right' && first.region === panel;
+      const covered = leftOpen && first?.dir === 1 && first.frame === frame && first.region.contains(el);
       if (!covered && el.closest('[inert]')) return;
       if (leftOpen && !covered) {
         kind = 'left'; region = el.closest(LEFT + ',[data-sidebar-mask]');
@@ -41,14 +47,17 @@ window.__ModuleLoader__.load({
         kind = 'right'; region = panel;
         session = panel.getAttribute('data-sidebar-right-session');
       } else {
-        if (el.closest('[data-rightbar-col]') || frame.querySelector(RIGHT)) return;
+        if (el.closest('[data-rightbar-col]')) return;
         kind = 'chat'; region = el.closest(CHAT);
         session = region?.getAttribute('data-conversation-session');
+        if (!session || activePanel(frame, session)?.matches(RIGHT)) return;
       }
       if (!region || (modal && modal !== region) || scrollsHorizontally(el, region)) return;
-      if (el.closest('button,[role="button"],a[href],[aria-haspopup="menu"]') &&
-          !(kind === 'left' && el.closest('[data-sidebar-scrollport]'))) return;
-      return {kind, region, session, frame};
+      const control = el.closest('button,[role="button"],a[href],[aria-haspopup="menu"]');
+      if (control && !(kind === 'left' && el.closest('[data-sidebar-scrollport]')) &&
+          !(kind === 'chat' && control.matches('[data-disclosure-row]')) &&
+          !(kind === 'right' && control.matches('button[data-sidebar-right-guide-entry],[data-files-entry] > div > button'))) return;
+      return {kind, region, session, frame, control};
     }
 
     function press(root, selector) {
@@ -59,22 +68,21 @@ window.__ModuleLoader__.load({
       return true;
     }
 
-    // Use the same controls as a tap. In particular the expand button sets
-    // expanded=true, rather than blindly toggling a session service.
-    function perform(cmd, {frame, region, session}) {
-      if (cmd === 'openLeft') return void press(frame, 'button[data-sidebar-opener]');
-      if (cmd === 'closeLeft') return void press(frame, LEFT + ' button[data-sidebar-toggle]');
-      if (cmd === 'openRight') return void press(frame, 'button[data-sidebar-right-expand]');
-      if (cmd !== 'closeRight') return;
+    // The shell can open the left drawer outside DOM propagation. Never toggle
+    // an already-open drawer again, or let a canceled flick open it instead.
+    function perform(cmd, {frame, region, session, kind}, commit) {
+      const leftOpen = () => !frame.hasAttribute('data-sidebar-collapsed');
+      const dismiss = () => press(frame, LEFT + ' button[data-sidebar-toggle]');
+      if (cmd === 'closeLeft') return !commit || !leftOpen() || dismiss();
+      if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]');
+      if (cmd === 'openLeft' && commit) return leftOpen() || press(frame, 'button[data-sidebar-opener]');
 
-      // Some shells also open the left drawer outside DOM propagation.
-      // Reconcile only the single swipe, never a subsequent tap or session.
-      const settle = closeSequence(() => press(frame, LEFT + ' button[data-sidebar-toggle]'),
-        () => press(region, 'button[data-sidebar-right-toggle]'));
+      const settle = closeSequence(dismiss, () => press(region, 'button[data-sidebar-right-toggle]'));
       function reconcile() {
         if (!frame.isConnected || !region.isConnected || !frame.matches('[data-sidebar-drawer]') ||
-            region.closest('[hidden]') || region.getAttribute('data-sidebar-right-session') !== session) return dispose();
-        settle(!frame.hasAttribute('data-sidebar-collapsed'), region.matches(RIGHT));
+            region.closest('[hidden]') || region.getAttribute(kind === 'chat' ? 'data-conversation-session' :
+              'data-sidebar-right-session') !== session) return dispose();
+        settle(leftOpen(), commit && cmd === 'closeRight' && region.matches(RIGHT));
       }
       const observer = new MutationObserver(reconcile);
       observer.observe(frame, {attributeFilter:['data-sidebar-collapsed','data-sidebar-drawer']});
@@ -99,12 +107,161 @@ window.__ModuleLoader__.load({
       if (kind === 'right' && dx > 0) return 'closeRight';
     }
 
-    function bind(surface, locateTarget, performAction) {
-      let start, pending, release;
+    // Distance is measured in the intended direction, including on a return
+    // stroke. A pause must age out an earlier flick, not preserve its speed.
+    function sample(g, distance, time) {
+      const points = g.points;
+      points.push({distance, time});
+      while (points.length > 1 && time - points[0].time > 110) points.shift();
+      // Prefer a deliberate return flick over the outbound motion before it.
+      let from = points[0];
+      for (let i = points.length - 2; i >= 0; i--) {
+        if (time - points[i].time >= 20 && Math.abs(distance - points[i].distance) >= 20) {
+          from = points[i];
+          break;
+        }
+      }
+      const dt = time - from.time;
+      g.speed = dt >= 20 ? (distance - from.distance) / dt : 0;
+      g.progress = Math.min(1, Math.max(0, distance / g.width));
+    }
+    function completes(g) {
+      if (g.speed <= -0.55) return false;
+      return g.progress >= 0.4 || (g.progress * g.width >= 36 && g.speed >= 0.55);
+    }
+    function position(left, opening, width, progress) {
+      const visible = opening ? progress : 1 - progress;
+      return {x:(left ? -1 : 1) * width * (1 - visible), opacity:visible * (left ? 1 : 0.6)};
+    }
+
+    // Keep the shell's real nodes, including their scrolling and focus state.
+    // Restore just the properties we borrowed, never the entire style attribute.
+    function styles() {
+      const saved = new Map();
+      function set(node, key, value) {
+        if (!node) return;
+        if (!saved.has(node)) saved.set(node, new Map());
+        const props = saved.get(node), s = node.style;
+        if (!props.has(key)) props.set(key, [s.getPropertyValue(key), s.getPropertyPriority(key)]);
+        s.setProperty(key, value, 'important');
+      }
+      function restore() {
+        for (const [node, props] of saved) for (const [key, [value, priority]] of props) {
+          if (value) node.style.setProperty(key, value, priority);
+          else node.style.removeProperty(key);
+        }
+        saved.clear();
+      }
+      return {set, restore};
+    }
+
+    function preview(cmd, {frame, session, region, kind}, cancel) {
+      const left = cmd.endsWith('Left'), opening = kind === 'chat';
+      const mask = frame.querySelector('[data-sidebar-mask]');
+      const drawer = mask?.nextElementSibling;
+      const panel = left ? drawer : activePanel(frame, session);
+      const width = panel?.offsetWidth || frame.clientWidth;
+      // Translate docked cells together by the full width. Transforming their
+      // common ancestor would also move fixed, independently floating windows.
+      const cells = left ? (drawer?.querySelector('[data-shortcut-modal="sidebar"]') ? [drawer] : []) :
+        Array.from(panel?.querySelectorAll('[data-dockkit-host="dock"],[data-dockkit-empty],[data-dockkit-divider]') || [])
+          .filter(node => !node.closest('[hidden],[data-dockkit-float]'));
+      if (!cells.length || !width) return {width:width || window.innerWidth};
+      const {set, restore} = styles();
+      // A cold tab's real body mounts on first open. Give its empty pane a
+      // quiet placeholder without opening a file or starting a tab on preview.
+      const cold = styles();
+      if (cmd === 'openRight') for (const cell of cells) {
+        const body = cell.querySelector('[data-dockkit-pane-body]');
+        if (!body || body.querySelector('[data-sidebar-right-tab]')) continue;
+        const ink = 'var(--dsw-alias-border-l3)';
+        const bar = `linear-gradient(${ink},${ink})`;
+        cold.set(body, 'background-image', [bar,bar,bar].join(','));
+        cold.set(body, 'background-position', '20px 32px,20px 62px,20px 84px');
+        cold.set(body, 'background-size', '38% 12px,78% 8px,58% 8px');
+        cold.set(body, 'background-repeat', 'no-repeat');
+      }
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      let raf, timer, disposed = false, progress = 0;
+      const sessionRoot = panel.parentElement?.closest('[data-sidebar-right-session]');
+      const watch = new MutationObserver(() => {
+        if (!region.isConnected || !panel.isConnected || region.closest('[hidden]') || panel.closest('[hidden]') ||
+            (!left && panel.getAttribute('data-sidebar-right-session') !== session) ||
+            !frame.matches('[data-sidebar-drawer]') || (session && region.getAttribute(kind === 'chat' ?
+              'data-conversation-session' : 'data-sidebar-right-session') !== session)) cancel();
+      });
+      for (const node of [frame, region, panel, sessionRoot]) if (node) {
+        watch.observe(node, {attributeFilter:['hidden','data-sidebar-drawer','data-sidebar-right-session','data-conversation-session']});
+      }
+      function transition(node, key, ms) {
+        set(node, 'transition-property', ms ? key : 'none');
+        if (!ms) return;
+        set(node, 'transition-duration', ms + 'ms');
+        set(node, 'transition-delay', '0s');
+        set(node, 'transition-timing-function', 'cubic-bezier(.2,.75,.25,1)');
+      }
+      for (const cell of cells) {
+        transition(cell, 'transform', 0);
+        set(cell, 'visibility', 'visible');
+      }
+      transition(mask, 'opacity', 0);
+      if (!left) {
+        set(mask, 'z-index', panel.matches('[data-sidebar-right-panel="fullscreen"]') ? '39' : '9');
+        set(mask, 'pointer-events', 'none');
+        if (cmd === 'closeRight') set(drawer, 'visibility', 'hidden');
+      }
+      function paint(p) {
+        const {x, opacity} = position(left, opening, width, p);
+        for (const cell of cells) set(cell, 'transform', x ? `translate3d(${x}px,0,0)` : 'none');
+        set(mask, 'opacity', String(opacity));
+      }
+      function dispose() {
+        if (disposed) return;
+        disposed = true;
+        watch.disconnect();
+        cancelAnimationFrame(raf);
+        clearTimeout(timer);
+        // The original mask lives ABOVE the right panel. Fade nothing across
+        // it when returning the mask to its native stacking order.
+        if (!left && mask) {
+          transition(mask, 'opacity', 0);
+          set(mask, 'opacity', '0');
+          void mask.offsetWidth;
+        }
+        cold.restore();
+        restore();
+      }
+      function move(p) {
+        progress = p;
+        if (raf === undefined) raf = requestAnimationFrame(() => {
+          raf = undefined;
+          paint(progress);
+        });
+      }
+      function finish(commit, speed) {
+        cancelAnimationFrame(raf);
+        if (commit) cold.restore();
+        const end = Number(commit), remaining = Math.abs(end - progress);
+        const ms = reduced || !remaining ? 0 : Math.round(120 + 110 * remaining / Math.max(1, Math.abs(speed) * 1.4));
+        paint(progress);
+        // Resolve the last finger position once, not on each move. Real CSS
+        // transitions let the panel's own transitionend bookkeeping run.
+        void frame.offsetWidth;
+        for (const cell of cells) transition(cell, 'transform', ms);
+        transition(mask, 'opacity', ms);
+        paint(end);
+        timer = setTimeout(dispose, ms + 50);
+      }
+      return {width, move, finish, dispose};
+    }
+
+    function bind(surface, locateTarget, performAction, createPreview) {
+      let start, view, release, clickGuard;
       function cancel() {
         start = undefined;
-        if (pending !== undefined) surface.clearTimeout(pending);
-        pending = undefined;
+        clickGuard = undefined;
+        view?.dispose?.();
+        view = undefined;
         if (typeof release === 'function') release();
         release = undefined;
       }
@@ -113,7 +270,7 @@ window.__ModuleLoader__.load({
         if (!point || e.defaultPrevented || point.clientX < 24 || point.clientX > surface.innerWidth - 24) return;
         const el = e.target?.nodeType === 3 ? e.target.parentElement : e.target;
         const hit = locateTarget(el);
-        if (hit) start = {...hit, el, source, id, x:point.clientX, y:point.clientY, time:e.timeStamp};
+        if (hit) start = {...hit, el, source, id, x:point.clientX, y:point.clientY, points:[{distance:0, time:e.timeStamp}]};
       }
       function current(first) {
         if (!first.region.isConnected) return false;
@@ -122,33 +279,35 @@ window.__ModuleLoader__.load({
       }
       function track(e, point, id, final) {
         if (!start) return;
-        if (!point || id !== start.id || e.defaultPrevented || e.timeStamp - start.time > 900) return cancel();
+        if (!point || id !== start.id || e.defaultPrevented) return cancel();
         const dx = point.clientX - start.x, ax = Math.abs(dx), ay = Math.abs(point.clientY - start.y);
         if (!Number.isFinite(ax) || !Number.isFinite(ay)) return cancel();
-        if (ay >= 12 && ay >= ax) return cancel();
-        if (ax >= 12) {
-          const dir = Math.sign(dx);
-          if (start.dir && start.dir !== dir) return cancel();
-          start.dir = dir;
-        }
-        const first = start;
-        if (final) start = undefined;
-        if (ax < (first.kind === 'chat' ? 68 : 56) || ax < ay * 1.6) return;
-        const cmd = action(first.kind, dx);
-        if (!cmd) return;
-        if (cmd === 'openLeft') {
-          if (!final || !current(first)) return;
-          pending = surface.setTimeout(() => {
-            pending = undefined;
-            if (!e.defaultPrevented && current(first)) performAction(cmd, first);
-          }, 120);
-          return;
-        }
-        if ((final || !first.claimed) && !current(first)) return cancel();
-        first.claimed = true;
+        const g = start;
+        if (!g.cmd) {
+          if (ay >= 12 && ay >= ax) return cancel();
+          if (ax < 12 || ax < ay * 1.6) {
+            if (final) cancel();
+            return;
+          }
+          g.cmd = action(g.kind, dx);
+          g.dir = Math.sign(dx);
+          if (!g.cmd || !current(g)) return cancel();
+          view = createPreview(g.cmd, g, cancel);
+          g.width = view.width;
+        } else if (final && !current(g)) return cancel();
         if (e.cancelable) e.preventDefault();
-        if (cmd === 'closeRight') e.stopImmediatePropagation?.();
-        if (final) release = performAction(cmd, first);
+        if (g.dir > 0) e.stopImmediatePropagation?.();
+        sample(g, dx * g.dir, e.timeStamp);
+        view.move?.(g.progress);
+        if (final) {
+          start = undefined;
+          // Some pointer-only engines still synthesize a click after a drag.
+          // Never consume keyboard clicks, our own dispatch or a new contact.
+          clickGuard = {origin:g.control || g.el, until:e.timeStamp + 350};
+          const commit = completes(g);
+          release = performAction(g.cmd, g, commit);
+          view?.finish?.(commit && release !== false, g.speed);
+        }
       }
       function touch(e, final) {
         if (start?.source !== 'touch') return;
@@ -159,6 +318,13 @@ window.__ModuleLoader__.load({
       // A physical contact can generate both streams. Once touchstart arrives
       // it owns the sequence, including after the browser sends pointercancel.
       const handlers = {
+        click(e) {
+          if (!clickGuard || !e.isTrusted || !e.detail || e.timeStamp > clickGuard.until ||
+              !clickGuard.origin.contains(e.target)) return;
+          clickGuard = undefined;
+          if (e.cancelable) e.preventDefault();
+          e.stopImmediatePropagation();
+        },
         pointerdown(e) {
           if (e.pointerType !== 'touch' || !e.isPrimary) return cancel();
           if (start?.source !== 'touch') begin(e, e, 'pointer', e.pointerId);
@@ -175,7 +341,7 @@ window.__ModuleLoader__.load({
         resize:cancel, keydown:cancel
       };
       for (const [name, fn] of Object.entries(handlers)) {
-        surface.addEventListener(name, fn, {capture:true, passive:!/move$|end$|up$/.test(name)});
+        surface.addEventListener(name, fn, {capture:true, passive:!/move$|end$|up$|^click$/.test(name)});
       }
       return () => {
         cancel();
@@ -183,14 +349,14 @@ window.__ModuleLoader__.load({
       };
     }
     function SwipeBridge() {
-      useEffect(() => bind(window, locate, perform), []);
+      useEffect(() => bind(window, locate, perform, preview), []);
       return null;
     }
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.1'
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2'
         }, SwipeBridge));
       }
     };
