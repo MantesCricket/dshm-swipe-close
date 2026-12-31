@@ -1,7 +1,7 @@
 {
   "name": "dshm-swipe-close",
-  "version": "2.2.2",
-  "description": "双向侧边栏手势 · 跟手拖动与回弹 · Drag either sidebar to open or close",
+  "version": "2.2.3",
+  "description": "双向侧边栏手势 · 跟手拖动、惯性滑动与回弹 · Drag and flick either sidebar",
   "private": true,
   "type": "module",
   "exports": {".":"./index.js", "./client":"./client.js", "./locale/*.json":"./locale/*.json", "./icon":"./icon.svg"},
