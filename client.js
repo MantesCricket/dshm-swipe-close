@@ -28,6 +28,59 @@ window.__ModuleLoader__.load({
         !p.closest('[hidden]') && p.getAttribute('data-sidebar-right-session') === session);
     }
 
+    function frameOf(target) {
+      return target?.closest?.('[data-sidebar-drawer]');
+    }
+    function openerFrame(target) {
+      return frameOf(target?.closest?.('button[data-sidebar-opener]'));
+    }
+    function rightOwner(frame) {
+      const region = Array.from(frame.querySelectorAll(RIGHT)).find(p => !p.closest('[hidden]'));
+      if (region) return {frame, region, session:region.getAttribute('data-sidebar-right-session')};
+    }
+
+    // Ownership is separate from drag recognition. Even an edge swipe or a
+    // gesture owned by a document must not open the drawer behind the panel.
+    function drawerGate(visible, valid, leftOpen, dismiss) {
+      let owner;
+      const closing = new WeakSet();
+      function reset() { owner = undefined; }
+      function begin(frame) { owner = frame && visible(frame); }
+      function blocks(frame) {
+        if (owner && !valid(owner)) reset();
+        return !!frame && (owner?.frame === frame || !!visible(frame));
+      }
+      function reconcile(frame) {
+        if (!leftOpen(frame)) { closing.delete(frame); return false; }
+        if (!blocks(frame)) return false;
+        if (closing.has(frame)) return true;
+        closing.add(frame);
+        if (dismiss(frame)) return true;
+        closing.delete(frame);
+        return false;
+      }
+      return {begin, blocks, reconcile, reset};
+    }
+
+    function installGate() {
+      const gate = drawerGate(rightOwner, ({frame, region, session}) =>
+        frame.isConnected && frame.matches('[data-sidebar-drawer]') && frame.contains(region) &&
+        !region.closest('[hidden]') && region.getAttribute('data-sidebar-right-session') === session,
+        frame => !frame.hasAttribute('data-sidebar-collapsed'),
+        frame => press(frame, LEFT + ' button[data-sidebar-toggle]'));
+      // A native layout toggle need not dispatch a DOM click. Watch only the
+      // shell's open/close attributes; do not intercept content pointer events.
+      const observer = new MutationObserver(records => {
+        const frames = new Set(records.map(r => frameOf(r.target)));
+        for (const frame of frames) if (frame?.isConnected) gate.reconcile(frame);
+      });
+      observer.observe(document.documentElement, {subtree:true, attributeFilter:[
+        'data-sidebar-collapsed','data-sidebar-drawer','data-sidebar-right-open','data-rightbar-fullscreen'
+      ]});
+      for (const frame of document.querySelectorAll('[data-sidebar-drawer]')) gate.reconcile(frame);
+      return {gate, disconnect:() => observer.disconnect()};
+    }
+
     function locate(el, first) {
       const frame = el?.closest?.('[data-sidebar-drawer]');
       if (!frame || el.closest(SKIP) || el.isContentEditable) return;
@@ -71,12 +124,14 @@ window.__ModuleLoader__.load({
 
     // The shell can open the left drawer outside DOM propagation. Never toggle
     // an already-open drawer again, or let a canceled flick open it instead.
-    function perform(cmd, {frame, region, session, kind}, commit, before) {
+    function perform(cmd, {frame, region, session, kind}, commit, before, gate) {
       const leftOpen = () => !frame.hasAttribute('data-sidebar-collapsed');
-      const dismiss = () => press(frame, LEFT + ' button[data-sidebar-toggle]', cmd === 'closeLeft' ? before : undefined);
+      const dismiss = () => cmd === 'closeRight' ? gate.reconcile(frame) :
+        press(frame, LEFT + ' button[data-sidebar-toggle]', cmd === 'closeLeft' ? before : undefined);
       if (cmd === 'closeLeft') return !commit || !leftOpen() || dismiss();
       if (cmd === 'openRight') return !commit || press(frame, 'button[data-sidebar-right-expand]', before);
       if (cmd === 'openLeft' && commit) {
+        if (gate.blocks(frame)) return false;
         if (!leftOpen()) return press(frame, 'button[data-sidebar-opener]', before);
         before(); // The native swipe already opened it.
         return true;
@@ -296,7 +351,7 @@ window.__ModuleLoader__.load({
       return {navigate, check, reset};
     }
 
-    function bind(surface, locateTarget, performAction, createPreview, focus, fromTap) {
+    function bind(surface, locateTarget, performAction, createPreview, focus, fromTap, gate, getFrame, getOpener) {
       let start, view, release, clickGuard;
       function cancel() {
         start = undefined;
@@ -308,9 +363,11 @@ window.__ModuleLoader__.load({
       }
       function begin(e, point, source, id) {
         cancel();
-        if (!point || e.defaultPrevented || point.clientX < 24 || point.clientX > surface.innerWidth - 24) return;
         const el = e.target?.nodeType === 3 ? e.target.parentElement : e.target;
+        gate.begin(getFrame(el));
+        if (!point || e.defaultPrevented || point.clientX < 24 || point.clientX > surface.innerWidth - 24) return;
         const hit = locateTarget(el);
+        if (hit && hit.kind !== 'right' && gate.blocks(hit.frame)) return;
         if (hit) start = {...hit, el, source, id, x:point.clientX, y:point.clientY, points:[{distance:0, time:e.timeStamp}]};
       }
       function current(first) {
@@ -346,7 +403,7 @@ window.__ModuleLoader__.load({
           // Never consume keyboard clicks, our own dispatch or a new contact.
           clickGuard = {origin:g.control || g.el, until:e.timeStamp + 350};
           const commit = completes(g);
-          release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame));
+          release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame), gate);
           view?.finish?.(commit && release !== false, g.speed);
         }
       }
@@ -360,6 +417,17 @@ window.__ModuleLoader__.load({
       // it owns the sequence, including after the browser sends pointercancel.
       const handlers = {
         click(e) {
+          // Include programmatic clicks from the host. A new physical press
+          // already started a new sequence; keyboard activation needs no drag.
+          const frame = getOpener(e.target);
+          if (frame) {
+            if (e.isTrusted && !e.detail) gate.reset();
+            if (gate.blocks(frame)) {
+              if (e.cancelable) e.preventDefault();
+              e.stopImmediatePropagation();
+              return;
+            }
+          }
           if (!e.isTrusted || !e.detail) return;
           if (clickGuard && e.timeStamp <= clickGuard.until && clickGuard.origin.contains(e.target)) {
             clickGuard = undefined;
@@ -376,6 +444,7 @@ window.__ModuleLoader__.load({
         compositionstart:focus.reset,
         pointerdown(e) {
           focus.reset();
+          if (e.pointerType !== 'touch') gate.reset();
           if (e.pointerType !== 'touch' || !e.isPrimary) return cancel();
           if (start?.source !== 'touch') begin(e, e, 'pointer', e.pointerId);
         },
@@ -389,28 +458,33 @@ window.__ModuleLoader__.load({
         },
         touchmove:e => touch(e, false), touchend:e => touch(e, true), touchcancel:cancel,
         contextmenu:cancel, blur:e => { if (e.target === surface) { focus.reset(); cancel(); } },
-        pagehide() { focus.reset(); cancel(); },
-        resize:cancel, keydown() { focus.reset(); cancel(); }
+        pagehide() { gate.reset(); focus.reset(); cancel(); },
+        resize:cancel, keydown() { gate.reset(); focus.reset(); cancel(); }
       };
       for (const [name, fn] of Object.entries(handlers)) {
         surface.addEventListener(name, fn, {capture:true, passive:!/move$|end$|up$|^click$/.test(name)});
       }
       return () => {
+        gate.reset();
         focus.reset();
         cancel();
         for (const [name, fn] of Object.entries(handlers)) surface.removeEventListener(name, fn, true);
       };
     }
     function SwipeBridge() {
-      useEffect(() => bind(window, locate, perform, preview,
-        navigationFocus(() => performance.now(), dismissComposer), navigationFrame), []);
+      useEffect(() => {
+        const {gate, disconnect} = installGate();
+        const unbind = bind(window, locate, perform, preview,
+          navigationFocus(() => performance.now(), dismissComposer), navigationFrame, gate, frameOf, openerFrame);
+        return () => { disconnect(); unbind(); };
+      }, []);
       return null;
     }
     return {
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.2.1'
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2.2'
         }, SwipeBridge));
       }
     };
