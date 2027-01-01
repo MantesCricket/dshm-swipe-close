@@ -299,7 +299,7 @@ window.__ModuleLoader__.load({
     // session identifier or absolute time in a result. Nothing runs when idle.
     function makeMetrics(clock) {
       const listeners = new Set(), now = () => clock.performance.now();
-      let snapshot = {rows:[], remaining:8}, active, serial = 0;
+      let snapshot = {rows:[], remaining:0}, active, serial = 0;
       function update(rows, remaining) {
         snapshot = {rows, remaining};
         for (const notify of listeners) notify();
