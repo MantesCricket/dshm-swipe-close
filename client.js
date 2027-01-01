@@ -123,7 +123,7 @@ window.__ModuleLoader__.load({
       const button = send && buttons.length === 1 ? buttons[0] : buttons.find(b => b.getClientRects().length);
       if (!button) return false;
       function click() {
-        before?.();
+        before?.(true); // Distinguish a real click from native drawer adoption.
         button.click();
         return true;
       }
@@ -251,6 +251,13 @@ window.__ModuleLoader__.load({
       return {end, ms, lead, curve:`cubic-bezier(${x1},${y},${x2},1)`};
     }
 
+    // Let the initial motion run before mounting content. Don't wait for
+    // transitionend: the right panel uses that event to clear its opening flag.
+    function switchDelay(ms, lead = 0) {
+      const visible = ms - lead;
+      return Math.max(0, Math.floor(Math.min(64, visible * 0.3, visible - 96)));
+    }
+
     function dragMotion(width, reduced, paint, settle, request, drop, origin = 0) {
       let raf, pending, drawn;
       function stop() {
@@ -299,9 +306,9 @@ window.__ModuleLoader__.load({
     // session identifier or absolute time in a result. Nothing runs when idle.
     function makeMetrics(clock) {
       const listeners = new Set(), now = () => clock.performance.now();
-      let snapshot = {rows:[], remaining:8}, active, serial = 0;
-      function update(rows, remaining) {
-        snapshot = {rows, remaining};
+      let snapshot = {rows:[], remaining:8, deferred:true}, active, serial = 0;
+      function update(rows, remaining, deferred = snapshot.deferred) {
+        snapshot = {rows, remaining, deferred};
         for (const notify of listeners) notify();
       }
       function cancel() { active?.stop(); }
@@ -309,14 +316,19 @@ window.__ModuleLoader__.load({
         active?.stop('partial');
         if (!snapshot.remaining) return;
         let frame, timer, last, lifted, activity = now();
-        const intervals = [], row = {cmd};
+        let number = 0;
+        const intervals = [], row = {cmd, deferred:snapshot.deferred, frames:[]};
         function stop(outcome) {
           if (active !== probe) return;
           active = undefined;
           if (frame !== undefined) clock.cancelAnimationFrame(frame);
           clock.clearTimeout(timer);
           if (!outcome || lifted === undefined) return;
-          if (outcome === 'partial') { row.partial = true; delete row.peak; }
+          if (outcome === 'partial') {
+            row.partial = true;
+            delete row.peak; delete row.peakFrame; delete row.peakEnd; delete row.early;
+          }
+          if (row.state >= row.sent) row.response = row.state - row.sent;
           const gaps = intervals.map(item => item.gap).sort((a,b) => a-b);
           const n = gaps.length;
           if (n) row.before = (gaps[(n-1) >> 1] + gaps[n >> 1]) / 2;
@@ -332,11 +344,22 @@ window.__ModuleLoader__.load({
             if (last !== undefined) intervals.push({start:last,gap});
             if (intervals.length > 32) intervals.shift();
           } else {
-            if (row.first === undefined) {
-              row.first = time - lifted;
-              if (last !== undefined) row.across = gap;
-            } else row.peak = Math.max(row.peak || 0, gap);
-            if (time - lifted >= 300) return stop('complete');
+            const end = time - lifted;
+            number++;
+            if (row.frames.length < 96) row.frames.push(end);
+            else row.truncated = true;
+            if (number === 1) {
+              row.first = row.early = end;
+              if (last !== undefined) { row.across = gap; row.prior = lifted - last; }
+            } else {
+              if (last - lifted < 60) row.early = Math.max(row.early, gap);
+              if (row.peak === undefined || gap > row.peak) {
+                row.peak = gap;
+                row.peakFrame = number;
+                row.peakEnd = end;
+              }
+            }
+            if (end >= 300) return stop('complete');
           }
           last = time;
           frame = clock.requestAnimationFrame(tick);
@@ -365,6 +388,15 @@ window.__ModuleLoader__.load({
           changed() {
             if (active === probe && row.commit && row.state === undefined) row.state = now() - lifted;
           },
+          plan(wait) {
+            if (active === probe) row.hold = wait;
+          },
+          interrupted() {
+            if (active === probe && row.hold > 0) row.rushed = true;
+          },
+          pressed() {
+            if (active === probe && row.commit && row.sent === undefined) row.sent = now() - lifted;
+          },
           dispatch(run) {
             const at = now(), result = run();
             if (result && active === probe) row.call = now() - at;
@@ -377,6 +409,7 @@ window.__ModuleLoader__.load({
       }
       return {start, cancel, now, read:() => snapshot,
         subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        switchMode() { cancel(); update(snapshot.rows, snapshot.remaining, !snapshot.deferred); },
         toggle() { cancel(); update(snapshot.rows, snapshot.remaining ? 0 : 8); },
         clear() { cancel(); update([], snapshot.remaining); }
       };
@@ -492,6 +525,7 @@ window.__ModuleLoader__.load({
       }
       function settle({end, ms, curve, lead}, unpainted) {
         if (disposed) return;
+        slide.hold = end ? switchDelay(ms, lead) : 0;
         // A contact shorter than a frame still needs a resolved start style.
         // Read only on that path, instead of holding the slide for two rAFs.
         if (unpainted && ms) void getComputedStyle(cells[0]).transform;
@@ -557,9 +591,15 @@ window.__ModuleLoader__.load({
       // Queue only a validated navigation, never a correction or a preview.
       // The task after rAF lets the compositor receive the slide before the
       // shell changes focus, mounts content and updates its column layout.
-      function afterPaint(run) {
+      function afterPaint(run, hold = 0) {
         let task;
-        const frame = surface.requestAnimationFrame(() => { task = surface.setTimeout(flush, 0); });
+        const deadline = hold && surface.performance.now() + hold;
+        const frame = surface.requestAnimationFrame(() => {
+          if (pending !== flush) return;
+          // The frame may itself have been late. Only wait the unspent part.
+          const wait = hold ? Math.max(0, deadline - surface.performance.now()) : 0;
+          task = surface.setTimeout(flush, wait);
+        });
         const fallback = surface.setTimeout(flush, 80);
         function clear() {
           if (pending !== flush) return false;
@@ -569,7 +609,7 @@ window.__ModuleLoader__.load({
           surface.clearTimeout(fallback);
           return true;
         }
-        function flush() { if (clear()) run(); }
+        function flush(reason) { if (clear()) run(reason); }
         flush.cancel = clear;
         pending = flush;
       }
@@ -621,14 +661,20 @@ window.__ModuleLoader__.load({
           if (!preparing || !commit || !slide?.finish) return click();
           launched = true;
           if (!slide.finish(true, g.speed)) return click();
-          afterPaint(() => {
+          const hold = metrics?.read().deferred === false ? 0 : slide.hold || 0;
+          g.probe?.plan(hold);
+          afterPaint(reason => {
             if (sliding !== slide) return;
+            if (reason === 'contact') g.probe?.interrupted();
             if (!current(g) || !click()) { cancel(); return; }
             slide.reveal?.();
-          });
+          }, hold);
           return true;
         }
-        release = performAction(g.cmd, g, commit, () => focus.navigate(g.frame), gate, send);
+        release = performAction(g.cmd, g, commit, pressing => {
+          focus.navigate(g.frame);
+          if (pressing) g.probe?.pressed();
+        }, gate, send);
         preparing = false;
         if (!launched) slide?.finish?.(commit && release !== false, g.speed);
         if (commit && !pending && release !== false) slide?.reveal?.();
@@ -706,7 +752,7 @@ window.__ModuleLoader__.load({
         compositionstart:focus.reset,
         pointerdown(e) {
           // A fresh contact must see the committed owner, even inside one frame.
-          pending?.();
+          pending?.('contact');
           focus.reset();
           if (e.pointerType !== 'touch') gate.reset();
           if (e.pointerType !== 'touch' || !e.isPrimary) return resetContact();
@@ -716,7 +762,7 @@ window.__ModuleLoader__.load({
         pointerup(e) { if (start?.source === 'pointer') track(e, e, e.pointerId, true); },
         pointercancel() { if (start?.source === 'pointer') resetContact(); },
         touchstart(e) {
-          pending?.();
+          pending?.('contact');
           focus.reset();
           if (e.touches.length !== 1) return resetContact();
           begin(e, e.touches[0], 'touch', e.touches[0].identifier);
@@ -754,27 +800,49 @@ window.__ModuleLoader__.load({
     const words = {
       zh:{
         title:'侧栏滑动性能', recording:'检测中 · 剩余次数', paused:'检测已暂停', pause:'暂停检测', resume:'再测 8 次', clear:'清空记录',
-        intro:'每轮测 8 次，测完自动暂停。仅在本页内存保留最近 8 次，刷新即清空，不上传。',
+        intro:'每轮 8 次，测完自动暂停。切换模式不重置次数。最近 8 条仅存内存，不上传；刷新后清空并恢复实验模式。',
+        deferred:'实验 · 延后切换', baseline:'对照 · 原时序', useBase:'改用原时序', useDelay:'改用延后切换',
+        modeInfo:'实验模式先滑动，再触发开关，计划等待最多 64 毫秒。原时序沿用 2.2.5。暂停检测不影响模式，切换模式也不会自动续测。',
+        hold:'计划等待', rushed:'新触摸接手', direct:'未额外等待',
         empty:'回到聊天，左右滑动打开和收起侧栏，每次间隔约半秒，再来这里查看。',
         emptyPaused:'点「再测 8 次」开始检测，然后回到聊天滑动侧栏。', partial:'采样提前结束',
-        hint:'单位：毫秒。对比松手前的常规间隔与松手瞬间、之后的间隔。数值越大，回调等待越久，不等于屏幕实际掉帧。',
+        hint:'单位：毫秒。对比同一动作的「起步最长」和「松手后最长」。回调间隔不等于屏幕实际掉帧。',
+        early:'起步最长', sent:'点击时刻', response:'点击至确认', prior:'松手前等待', peakAt:'峰值帧', timeline:'回调时间线',
+        beforeClick:'点击前', duringClick:'跨点击', afterClick:'点击后', beforeState:'确认前', duringState:'跨确认', afterState:'确认后', noClick:'未发点击',
+        timing:'以松手处理开始为 0。起步最长包括首帧等待和前 60 毫秒内开始的完整回调间隔，可能跨过点击。计划等待从动画设置后算起，短动画或新触摸可能缩短等待。点击时刻指插件实际触发按钮的时间；原生已切换时不再点击。峰值帧为松手后最长间隔的结束帧。时间线按回调序号列出相对时刻，最多 96 个。',
         before:'松手前中位', across:'跨松手间隔', peak:'松手后最长', first:'首帧等待', ready:'动画准备', call:'开关调用', state:'状态响应',
         more:'计时说明', details:'松手前取最近 120 毫秒内完整帧回调间隔的中位数。跨松手间隔是松手前后两个回调之差，之后取约 300 毫秒内最长间隔，提前结束时不显示最长值。首帧等待、动画准备和状态响应从松手处理开始计时，分别到首次帧回调、动画设置完成和首次确认目标状态（可能松手前已切换）。开关调用只计同步操作，含按钮复核和焦点处理。— 表示未采到或不适用。',
         openLeft:'打开左栏',closeLeft:'收起左栏',openRight:'打开右栏',closeRight:'收起右栏', bounce:'回弹', unknown:'未确认切换', corrected:'已校正重复坐标', latest:'最近一次'
       },
       en:{
         title:'Sidebar performance',recording:'Recording · remaining',paused:'Recording paused',pause:'Pause',resume:'Record 8 more',clear:'Clear results',
-        intro:'Stops after 8 swipes. Only the last 8 are kept in memory until reload. Nothing is uploaded.',
+        intro:'Stops after 8 swipes. Switching keeps the count. Only the latest 8 are held in memory. Reload clears them and restores the experiment. No uploads.',
+        deferred:'Test · Deferred', baseline:'Control · Original', useBase:'Use original', useDelay:'Use deferred',
+        modeInfo:'Deferred starts motion before the toggle, targeting up to 64 ms. Original uses 2.2.5 timing. Switching modes does not resume recording or vice versa.',
+        hold:'Planned wait', rushed:'New touch', direct:'No added wait',
         empty:'In chat, swipe to open and close either sidebar about half a second apart, then return here.',
         emptyPaused:'Select “Record 8 more” before swiping in chat.', partial:'Sample cut short',
-        hint:'Times in ms. Compare the usual pre-release interval with the gap across release and the longest one after. Callback gaps are not proof of dropped frames.',
+        hint:'Times in ms. Compare early and post-release peaks for the same action. Callback gaps do not prove dropped frames.',
+        early:'Early peak', sent:'Click time', response:'Click to state', prior:'Before lift', peakAt:'Peak frame', timeline:'Callback timeline',
+        beforeClick:'Before click', duringClick:'Spans click', afterClick:'After click', beforeState:'Before confirmation', duringState:'Spans confirmation', afterState:'After confirmation', noClick:'No click sent',
+        timing:'Zero is the start of release handling. Early peak includes the first wait and full intervals starting in the first 60 ms, even across a click. Planned wait starts after setup; short transitions or new touches can shorten it. Click time marks the plugin click, skipped if the shell already switched. Peak frame ends the longest post-release interval. The timeline shows up to 96 numbered callback times relative to zero.',
         before:'Median before',across:'Across lift',peak:'Peak after',first:'First callback',ready:'Motion setup',call:'Toggle call',state:'State change',
         more:'About these times',details:'Median uses full callback intervals in the preceding 120 ms. Across lift spans the last callback before and first after release. Peak covers the next ~300 ms and is omitted for partial samples. First callback, motion setup and first confirmation of the target state are timed from release handling. The state may already have changed. Toggle call includes synchronous validation and focus handling. — means unavailable or not applicable.',
         openLeft:'Open left',closeLeft:'Close left',openRight:'Open right',closeRight:'Close right',bounce:'Returned',unknown:'Unconfirmed',corrected:'Duplicate corrected',latest:'Latest'
       }
     };
+    function peakLabel(r, t) {
+      if (r.peakFrame === undefined) return '';
+      const end = r.peakEnd, start = end - r.peak;
+      const parts = [t('peakAt')+' #'+r.peakFrame, start.toFixed(1)+'–'+end.toFixed(1)+' ms'];
+      for (const [at,key] of [[r.sent,'Click'],[r.state,'State']]) {
+        if (Number.isFinite(at)) parts.push(t((at < start ? 'after' : at > end ? 'before' : 'during') + key));
+      }
+      return parts.join(' · ');
+    }
     function PerformanceSection({metrics,t}) {
-      const {rows,remaining} = useSyncExternalStore(metrics.subscribe, metrics.read);
+      const {rows,remaining,deferred} = useSyncExternalStore(metrics.subscribe, metrics.read);
+      const value = n => Number.isFinite(n) ? n.toFixed(1) : '—';
       const secondary = {fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-secondary)'};
       const line = {display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'};
       const card = {padding:'12px 14px',border:'1px solid var(--dsw-alias-settings-card-stroke)',
@@ -785,22 +853,34 @@ window.__ModuleLoader__.load({
         display:'grid',gridTemplateColumns:'minmax(0,1fr)',gap:12,overflowWrap:'anywhere'}},
         h('h2',{style:{margin:0,fontSize:18,fontWeight:500,lineHeight:'28px'}},t('title')),
         h('div',{style:{...card,display:'grid',gap:8}},
+          h('div',{style:{...line,justifyContent:'space-between'}},
+            h('strong',{role:'status'},t(deferred?'deferred':'baseline')),
+            h('button',{type:'button',style:button,onClick:metrics.switchMode},t(deferred?'useBase':'useDelay'))),
+          h('div',{style:secondary},t('modeInfo')),
           h('strong',{role:'status'},remaining ? t('recording')+' '+remaining : t('paused')),
           h('div',{style:secondary},t('intro')),
           h('div',{style:line},h('button',{type:'button',style:button,onClick:metrics.toggle},t(remaining?'pause':'resume')),
             h('button',{type:'button',disabled:!rows.length,style:{...button,opacity:rows.length?1:0.5},onClick:metrics.clear},t('clear')))),
         h('div',{style:secondary},t(rows.length?'hint':remaining?'empty':'emptyPaused')),
-        h('details',null,h('summary',{style:{cursor:'pointer',lineHeight:'36px'}},t('more')),h('div',{style:secondary},t('details'))),
+        h('details',null,h('summary',{style:{cursor:'pointer',lineHeight:'38px'}},t('more')),
+          h('p',{style:secondary},t('timing')),h('p',{style:secondary},t('details'))),
         rows.map((r,i)=>h('article',{key:r.id,style:card},
           h('div',{style:line},h('strong',null,t(r.cmd)),
             h('span',{style:secondary},i?'#'+r.id:t('latest')),
+            h('span',{style:secondary},t(r.deferred?'deferred':'baseline')),
             !r.commit?h('span',null,t('bounce')):r.state===undefined?h('span',null,t('unknown')):null,
+            r.commit && r.sent===undefined?h('span',{style:secondary},t('noClick')):null,
+            r.deferred && r.sent!==undefined && (r.rushed || !r.hold)?h('span',{style:secondary},t(r.rushed?'rushed':'direct')):null,
             r.partial?h('span',{style:secondary},t('partial')):null,
             r.corrected?h('span',{style:secondary},t('corrected')):null),
           h('dl',{style:{margin:'10px 0 0',display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(82px,100%),1fr))',gap:'8px 6px'}},
-            ['before','across','peak','first','ready','call','state'].map(k=>h('div',{key:k},
+            ['before','across','peak','first','early','ready','sent','state','response'].map(k=>h('div',{key:k},
               h('dt',{style:secondary},t(k)),h('dd',{style:{margin:0,fontSize:16,fontVariantNumeric:'tabular-nums'}},
-                Number.isFinite(r[k])?r[k].toFixed(1):'—'))))))
+                value(r[k]))))),
+          r.peakFrame ? h('div',{style:{marginTop:10,lineHeight:'21px'}},peakLabel(r,t)) : null,
+          h('details',{style:secondary},h('summary',{style:{cursor:'pointer',lineHeight:'38px'}},t('timeline')),
+            h('div',null,t('prior')+' '+value(r.prior)+' ms · '+t('call')+' '+value(r.call)+' ms · '+t('hold')+' '+value(r.hold)+' ms'),
+            h('div',{style:{fontVariantNumeric:'tabular-nums'}},r.frames.map((v,j)=>'#'+(j+1)+'\u00a0'+value(v)).join(' · '),r.truncated?' …':''))))
       );
     }
     return {
@@ -810,7 +890,7 @@ window.__ModuleLoader__.load({
         ctx.effect(() => ctx.locale.register(ns, words));
         const t = ctx.locale.bind(ns);
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.2.5'
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2.6'
         }, () => h(SwipeBridge,{metrics})));
         ctx.slots.inject('settings.section', () => ctx.slots.register({
           name:'settings.section', id:'dshm-swipe-close', order:59, locale:ns, label:() => t('title')
