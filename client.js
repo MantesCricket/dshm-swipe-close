@@ -1,7 +1,7 @@
 window.__ModuleLoader__.load({
   id: 'dshm-swipe-close',
   factory(require) {
-    const {useEffect} = require('react');
+    const {useEffect, useSyncExternalStore, createElement:h} = require('react');
     const LEFT = '[data-shortcut-modal="sidebar"][aria-modal="true"]';
     const RIGHT = '[data-sidebar-right-panel][data-sidebar-right-open]';
     const CHAT = '[data-conversation-content][data-conversation-session]';
@@ -105,9 +105,9 @@ window.__ModuleLoader__.load({
         session = region?.getAttribute('data-conversation-session');
         if (!session || activePanel(frame, session)?.matches(RIGHT)) return;
       }
-      // Check scroll ownership at contact and axis lock. Don't remeasure the
-      // entire ancestor chain at lift after we've already taken this drag.
-      if (!region || (modal && modal !== region) || (!first?.width && scrollsHorizontally(el, region))) return;
+      // Only measure horizontal overflow when locking the axis. Ordinary taps,
+      // vertical scrolls and the subsequent release need no ancestor layout.
+      if (!region || (modal && modal !== region) || (first && !first.width && scrollsHorizontally(el, region))) return;
       const control = el.closest('button,[role="button"],a[href],[aria-haspopup="menu"]');
       if (control && !(kind === 'left' && el.closest('[data-sidebar-scrollport]')) &&
           !(kind === 'chat' && control.matches('[data-disclosure-row]')) &&
@@ -116,8 +116,11 @@ window.__ModuleLoader__.load({
     }
 
     function press(root, selector, before, send) {
-      const available = b => !b.disabled && !b.closest('[hidden],[inert]') && b.getClientRects().length;
-      const button = Array.from(root.querySelectorAll(selector)).find(available);
+      const eligible = b => !b.disabled && !b.closest('[hidden],[inert]');
+      const buttons = Array.from(root.querySelectorAll(selector)).filter(eligible);
+      // The common, single-target case only needs a layout read immediately
+      // before dispatch, not another one on the release path before animation.
+      const button = send && buttons.length === 1 ? buttons[0] : buttons.find(b => b.getClientRects().length);
       if (!button) return false;
       function click() {
         before?.();
@@ -125,7 +128,8 @@ window.__ModuleLoader__.load({
         return true;
       }
       if (!send) return click();
-      return send(() => button.isConnected && root.contains(button) && button.matches(selector) && !!available(button) && click());
+      return send(() => button.isConnected && root.contains(button) && button.matches(selector) &&
+        eligible(button) && !!button.getClientRects().length && click());
     }
 
     // The shell can open the left drawer outside DOM propagation. Never toggle
@@ -188,8 +192,9 @@ window.__ModuleLoader__.load({
 
     // Distance is measured in the intended direction, including on a return
     // stroke. A pause must age out an earlier flick, not preserve its speed.
-    function sample(g, distance, time) {
+    function sample(g, distance, time, final = false) {
       const points = g.points;
+      const last = points[points.length - 1];
       points.push({distance, time});
       while (points.length > 1 && time - points[0].time > 110) points.shift();
       // Prefer a deliberate return flick over the outbound motion before it.
@@ -202,6 +207,19 @@ window.__ModuleLoader__.load({
       }
       const dt = time - from.time;
       g.speed = dt >= 20 ? (distance - from.distance) / dt : 0;
+      // ArkWeb may repeat the last move coordinate at lift. A duplicate is
+      // not evidence of braking. Never extend the window with more repeats.
+      const delta = last ? distance - last.distance : 0;
+      if (!final && Math.abs(delta) > 0.5) {
+        g.tail = delta * g.speed > 0 && Math.abs(g.speed) >= 0.55 && time - last.time <= 50
+          ? {distance, time, speed:g.speed} : undefined;
+      }
+      if (final && g.tail && time >= g.tail.time && time - g.tail.time <= 32 &&
+          Math.abs(distance - g.tail.distance) <= 0.5 && Math.abs(delta) <= 0.5 &&
+          Math.abs(g.speed) < Math.abs(g.tail.speed) && g.speed * g.tail.speed >= 0) {
+        g.speed = g.tail.speed;
+        g.corrected = true;
+      }
       g.progress = Math.min(1, Math.max(0, distance / g.width));
     }
     function completes(g) {
@@ -277,7 +295,94 @@ window.__ModuleLoader__.load({
       return {set, restore};
     }
 
-    function preview(cmd, {frame, session, region, kind}, cancel, origin = 0) {
+    // A page-local, bounded probe. Never retain an event, target, coordinate,
+    // session identifier or absolute time in a result. Nothing runs when idle.
+    function makeMetrics(clock) {
+      const listeners = new Set(), now = () => clock.performance.now();
+      let snapshot = {rows:[], remaining:8}, active, serial = 0;
+      function update(rows, remaining) {
+        snapshot = {rows, remaining};
+        for (const notify of listeners) notify();
+      }
+      function cancel() { active?.stop(); }
+      function start(cmd) {
+        active?.stop('partial');
+        if (!snapshot.remaining) return;
+        let frame, timer, last, lifted, activity = now();
+        const intervals = [], row = {cmd};
+        function stop(outcome) {
+          if (active !== probe) return;
+          active = undefined;
+          if (frame !== undefined) clock.cancelAnimationFrame(frame);
+          clock.clearTimeout(timer);
+          if (!outcome || lifted === undefined) return;
+          if (outcome === 'partial') { row.partial = true; delete row.peak; }
+          const gaps = intervals.map(item => item.gap).sort((a,b) => a-b);
+          const n = gaps.length;
+          if (n) row.before = (gaps[(n-1) >> 1] + gaps[n >> 1]) / 2;
+          intervals.length = 0;
+          update([{...row, id:++serial}, ...snapshot.rows].slice(0,8), snapshot.remaining-1);
+        }
+        function tick() {
+          if (active !== probe) return;
+          frame = undefined;
+          const time = now(), gap = time - last;
+          if (lifted === undefined) {
+            if (time - activity > 180) { last = undefined; return; }
+            if (last !== undefined) intervals.push({start:last,gap});
+            if (intervals.length > 32) intervals.shift();
+          } else {
+            if (row.first === undefined) {
+              row.first = time - lifted;
+              if (last !== undefined) row.across = gap;
+            } else row.peak = Math.max(row.peak || 0, gap);
+            if (time - lifted >= 300) return stop('complete');
+          }
+          last = time;
+          frame = clock.requestAnimationFrame(tick);
+        }
+        function wake() {
+          if (active !== probe) return;
+          activity = now();
+          if (frame === undefined) frame = clock.requestAnimationFrame(tick);
+        }
+        const probe = {
+          stop, wake,
+          lift(at, commit, corrected) {
+            if (active !== probe) return;
+            lifted = at;
+            row.commit = commit;
+            row.corrected = !!corrected;
+            while (intervals.length && at - intervals[0].start > 120) intervals.shift();
+            wake();
+            timer = clock.setTimeout(() => stop('partial'), 600);
+          },
+          armed(success) {
+            if (active !== probe || lifted === undefined) return;
+            row.ready = now() - lifted;
+            if (!success) row.commit = false;
+          },
+          changed() {
+            if (active === probe && row.commit && row.state === undefined) row.state = now() - lifted;
+          },
+          dispatch(run) {
+            const at = now(), result = run();
+            if (result && active === probe) row.call = now() - at;
+            return result;
+          }
+        };
+        active = probe;
+        wake();
+        return probe;
+      }
+      return {start, cancel, now, read:() => snapshot,
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+        toggle() { cancel(); update(snapshot.rows, snapshot.remaining ? 0 : 8); },
+        clear() { cancel(); update([], snapshot.remaining); }
+      };
+    }
+
+    function preview(cmd, {frame, session, region, kind, probe}, cancel, origin = 0, onDone) {
       const left = cmd.endsWith('Left'), opening = kind === 'chat';
       const mask = frame.querySelector('[data-sidebar-mask]');
       const drawer = mask?.nextElementSibling;
@@ -306,14 +411,21 @@ window.__ModuleLoader__.load({
       const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
       let timer, disposed = false;
       const sessionRoot = panel.parentElement?.closest('[data-sidebar-right-session]');
+      function noteState() {
+        if (probe && (left ? !frame.hasAttribute('data-sidebar-collapsed') :
+            panel.hasAttribute('data-sidebar-right-open')) === opening) probe.changed();
+      }
       const watch = new MutationObserver(() => {
         if (!region.isConnected || !panel.isConnected || region.closest('[hidden]') || panel.closest('[hidden]') ||
             (!left && panel.getAttribute('data-sidebar-right-session') !== session) ||
             !frame.matches('[data-sidebar-drawer]') || (session && region.getAttribute(kind === 'chat' ?
-              'data-conversation-session' : 'data-sidebar-right-session') !== session)) cancel();
+              'data-conversation-session' : 'data-sidebar-right-session') !== session)) return cancel();
+        noteState();
       });
+      const watched = ['hidden','data-sidebar-drawer','data-sidebar-right-session','data-conversation-session'];
+      if (probe) watched.push(left ? 'data-sidebar-collapsed' : 'data-sidebar-right-open');
       for (const node of [frame, region, panel, sessionRoot]) if (node) {
-        watch.observe(node, {attributeFilter:['hidden','data-sidebar-drawer','data-sidebar-right-session','data-conversation-session']});
+        watch.observe(node, {attributeFilter:watched});
       }
       function transition(node, key, ms, curve, lead = 0) {
         set(node, 'transition-property', ms ? key : 'none');
@@ -328,6 +440,9 @@ window.__ModuleLoader__.load({
         set(cell, 'visibility', 'visible');
       }
       transition(mask, 'opacity', 0);
+      // Custom themes may blur the whole conversation under the scrim.
+      // Keep its original tint and restore the theme when the motion ends.
+      set(mask, 'backdrop-filter', 'none');
       if (!reduced) set(mask, 'will-change', 'opacity');
       if (!left) {
         set(mask, 'z-index', panel.matches('[data-sidebar-right-panel="fullscreen"]') ? '39' : '9');
@@ -369,10 +484,11 @@ window.__ModuleLoader__.load({
         if (!left && mask) {
           transition(mask, 'opacity', 0);
           set(mask, 'opacity', '0');
-          void mask.offsetWidth;
+          void getComputedStyle(mask).opacity;
         }
         cold.restore();
         restore();
+        onDone?.(slide);
       }
       function settle({end, ms, curve, lead}, unpainted) {
         if (disposed) return;
@@ -386,6 +502,8 @@ window.__ModuleLoader__.load({
         for (const cell of cells) transition(cell, 'transform', ms, curve, lead);
         transition(mask, 'opacity', ms, curve, lead);
         paint(end, true);
+        probe?.armed(end === 1);
+        noteState();
         clearTimeout(timer);
         timer = setTimeout(dispose, ms ? ms + 120 : 50);
       }
@@ -393,7 +511,8 @@ window.__ModuleLoader__.load({
         if (disposed) return;
         return motion.finish(commit, speed);
       }
-      return {width, move:motion.move, finish, dispose, handoff, reveal:cold.restore};
+      const slide = {width, move:motion.move, finish, dispose, handoff, reveal:cold.restore};
+      return slide;
     }
 
     // HarmonyOS Back hides the keyboard but can leave the editable focused.
@@ -432,7 +551,7 @@ window.__ModuleLoader__.load({
       return {navigate, check, reset};
     }
 
-    function bind(surface, locateTarget, performAction, createPreview, focus, fromTap, gate, getFrame, getOpener) {
+    function bind(surface, locateTarget, performAction, createPreview, focus, fromTap, gate, getFrame, getOpener, metrics) {
       let start, view, sliding, release, clickGuard, pending;
       let viewportWidth = surface.innerWidth;
       // Queue only a validated navigation, never a correction or a preview.
@@ -455,6 +574,7 @@ window.__ModuleLoader__.load({
         pending = flush;
       }
       function resetContact() {
+        start?.probe?.stop();
         start = undefined;
         clickGuard = undefined;
         view?.dispose?.();
@@ -467,7 +587,11 @@ window.__ModuleLoader__.load({
         sliding?.dispose?.();
         sliding = undefined;
       }
+      function slideDone(slide) {
+        if (sliding === slide && !pending) sliding = undefined;
+      }
       function cancel() {
+        metrics?.cancel();
         resetContact();
         stopSlide();
       }
@@ -485,12 +609,14 @@ window.__ModuleLoader__.load({
         const hit = locateTarget(first.el, first);
         return hit?.region === first.region && hit.frame === first.frame && hit.kind === first.kind && hit.session === first.session;
       }
-      function releaseDrag(g) {
+      function releaseDrag(g, at) {
         const commit = completes(g), slide = view;
+        g.probe?.lift(at, commit, g.corrected);
         sliding = slide;
         view = undefined;
         let launched = false, preparing = true;
-        function send(click) {
+        function send(dispatch) {
+          const click = g.probe ? () => g.probe.dispatch(dispatch) : dispatch;
           // A late close reconciliation is already outside the lift task.
           if (!preparing || !commit || !slide?.finish) return click();
           launched = true;
@@ -509,6 +635,7 @@ window.__ModuleLoader__.load({
       }
       function track(e, point, id, final) {
         if (!start) return;
+        const at = final && metrics?.now();
         if (!point || id !== start.id || e.defaultPrevented) return resetContact();
         const dx = point.clientX - start.x, ax = Math.abs(dx), ay = Math.abs(point.clientY - start.y);
         if (!Number.isFinite(ax) || !Number.isFinite(ay)) return resetContact();
@@ -524,19 +651,23 @@ window.__ModuleLoader__.load({
           if (!g.cmd || !current(g)) return resetContact();
           g.origin = sliding?.handoff?.(g.cmd, g.frame) ?? 0;
           stopSlide();
-          view = createPreview(g.cmd, g, cancel, g.origin);
+          g.probe = metrics?.start(g.cmd);
+          view = createPreview(g.cmd, g, cancel, g.origin, slideDone);
           g.width = view.width;
         } else if (final && !current(g)) return cancel();
         if (e.cancelable) e.preventDefault();
         if (g.dir > 0) e.stopImmediatePropagation?.();
-        sample(g, dx * g.dir, e.timeStamp);
+        sample(g, dx * g.dir, e.timeStamp, final);
         // Only this contact counts towards the flick and distance thresholds.
-        if (!final) return view.move?.(Math.min(1, Math.max(0, g.origin + dx * g.dir / g.width)));
+        if (!final) {
+          g.probe?.wake();
+          return view.move?.(Math.min(1, Math.max(0, g.origin + dx * g.dir / g.width)));
+        }
         start = undefined;
         // Some pointer-only engines still synthesize a click after a drag.
         // Never consume keyboard clicks, our own dispatch or a new contact.
         clickGuard = {origin:g.control || g.el, until:e.timeStamp + 350};
-        releaseDrag(g);
+        releaseDrag(g, at);
       }
       function touch(e, final) {
         if (start?.source !== 'touch') return;
@@ -610,21 +741,80 @@ window.__ModuleLoader__.load({
         for (const [name, fn] of Object.entries(handlers)) surface.removeEventListener(name, fn, true);
       };
     }
-    function SwipeBridge() {
+    function SwipeBridge({metrics}) {
       useEffect(() => {
         const {gate, disconnect} = installGate();
         const unbind = bind(window, locate, perform, preview,
-          navigationFocus(() => performance.now(), dismissComposer), navigationFrame, gate, frameOf, openerFrame);
+          navigationFocus(() => performance.now(), dismissComposer), navigationFrame, gate, frameOf, openerFrame, metrics);
         return () => { disconnect(); unbind(); };
-      }, []);
+      }, [metrics]);
       return null;
     }
+
+    const words = {
+      zh:{
+        title:'侧栏滑动性能', recording:'检测中 · 剩余次数', paused:'检测已暂停', pause:'暂停检测', resume:'再测 8 次', clear:'清空记录',
+        intro:'每轮测 8 次，测完自动暂停。仅在本页内存保留最近 8 次，刷新即清空，不上传。',
+        empty:'回到聊天，左右滑动打开和收起侧栏，每次间隔约半秒，再来这里查看。',
+        emptyPaused:'点「再测 8 次」开始检测，然后回到聊天滑动侧栏。', partial:'采样提前结束',
+        hint:'单位：毫秒。对比松手前的常规间隔与松手瞬间、之后的间隔。数值越大，回调等待越久，不等于屏幕实际掉帧。',
+        before:'松手前中位', across:'跨松手间隔', peak:'松手后最长', first:'首帧等待', ready:'动画准备', call:'开关调用', state:'状态响应',
+        more:'计时说明', details:'松手前取最近 120 毫秒内完整帧回调间隔的中位数。跨松手间隔是松手前后两个回调之差，之后取约 300 毫秒内最长间隔，提前结束时不显示最长值。首帧等待、动画准备和状态响应从松手处理开始计时，分别到首次帧回调、动画设置完成和首次确认目标状态（可能松手前已切换）。开关调用只计同步操作，含按钮复核和焦点处理。— 表示未采到或不适用。',
+        openLeft:'打开左栏',closeLeft:'收起左栏',openRight:'打开右栏',closeRight:'收起右栏', bounce:'回弹', unknown:'未确认切换', corrected:'已校正重复坐标', latest:'最近一次'
+      },
+      en:{
+        title:'Sidebar performance',recording:'Recording · remaining',paused:'Recording paused',pause:'Pause',resume:'Record 8 more',clear:'Clear results',
+        intro:'Stops after 8 swipes. Only the last 8 are kept in memory until reload. Nothing is uploaded.',
+        empty:'In chat, swipe to open and close either sidebar about half a second apart, then return here.',
+        emptyPaused:'Select “Record 8 more” before swiping in chat.', partial:'Sample cut short',
+        hint:'Times in ms. Compare the usual pre-release interval with the gap across release and the longest one after. Callback gaps are not proof of dropped frames.',
+        before:'Median before',across:'Across lift',peak:'Peak after',first:'First callback',ready:'Motion setup',call:'Toggle call',state:'State change',
+        more:'About these times',details:'Median uses full callback intervals in the preceding 120 ms. Across lift spans the last callback before and first after release. Peak covers the next ~300 ms and is omitted for partial samples. First callback, motion setup and first confirmation of the target state are timed from release handling. The state may already have changed. Toggle call includes synchronous validation and focus handling. — means unavailable or not applicable.',
+        openLeft:'Open left',closeLeft:'Close left',openRight:'Open right',closeRight:'Close right',bounce:'Returned',unknown:'Unconfirmed',corrected:'Duplicate corrected',latest:'Latest'
+      }
+    };
+    function PerformanceSection({metrics,t}) {
+      const {rows,remaining} = useSyncExternalStore(metrics.subscribe, metrics.read);
+      const secondary = {fontSize:13,lineHeight:'20px',color:'var(--dsw-alias-label-secondary)'};
+      const line = {display:'flex',alignItems:'center',gap:8,flexWrap:'wrap'};
+      const card = {padding:'12px 14px',border:'1px solid var(--dsw-alias-settings-card-stroke)',
+        borderRadius:14,background:'var(--dsw-alias-settings-card-fill)'};
+      const button = {font:'inherit',color:'inherit',background:'transparent',minHeight:42,padding:'6px 12px',
+        border:'1px solid var(--dsw-alias-border-l3)',borderRadius:10,cursor:'pointer'};
+      return h('section',{style:{color:'var(--dsw-alias-label-primary)',fontSize:14,padding:'8px 0 24px',
+        display:'grid',gridTemplateColumns:'minmax(0,1fr)',gap:12,overflowWrap:'anywhere'}},
+        h('h2',{style:{margin:0,fontSize:18,fontWeight:500,lineHeight:'28px'}},t('title')),
+        h('div',{style:{...card,display:'grid',gap:8}},
+          h('strong',{role:'status'},remaining ? t('recording')+' '+remaining : t('paused')),
+          h('div',{style:secondary},t('intro')),
+          h('div',{style:line},h('button',{type:'button',style:button,onClick:metrics.toggle},t(remaining?'pause':'resume')),
+            h('button',{type:'button',disabled:!rows.length,style:{...button,opacity:rows.length?1:0.5},onClick:metrics.clear},t('clear')))),
+        h('div',{style:secondary},t(rows.length?'hint':remaining?'empty':'emptyPaused')),
+        h('details',null,h('summary',{style:{cursor:'pointer',lineHeight:'36px'}},t('more')),h('div',{style:secondary},t('details'))),
+        rows.map((r,i)=>h('article',{key:r.id,style:card},
+          h('div',{style:line},h('strong',null,t(r.cmd)),
+            h('span',{style:secondary},i?'#'+r.id:t('latest')),
+            !r.commit?h('span',null,t('bounce')):r.state===undefined?h('span',null,t('unknown')):null,
+            r.partial?h('span',{style:secondary},t('partial')):null,
+            r.corrected?h('span',{style:secondary},t('corrected')):null),
+          h('dl',{style:{margin:'10px 0 0',display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(min(82px,100%),1fr))',gap:'8px 6px'}},
+            ['before','across','peak','first','ready','call','state'].map(k=>h('div',{key:k},
+              h('dt',{style:secondary},t(k)),h('dd',{style:{margin:0,fontSize:16,fontVariantNumeric:'tabular-nums'}},
+                Number.isFinite(r[k])?r[k].toFixed(1):'—'))))))
+      );
+    }
     return {
-      inject: ['slots'],
+      inject: ['slots','locale'],
       apply(ctx) {
+        const metrics = makeMetrics(window), ns = 'dshmSwipeMotion';
+        ctx.effect(() => ctx.locale.register(ns, words));
+        const t = ctx.locale.bind(ns);
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          name:'shell.overlay', id:'dshm-swipe-close.v2.2.4'
-        }, SwipeBridge));
+          name:'shell.overlay', id:'dshm-swipe-close.v2.2.5'
+        }, () => h(SwipeBridge,{metrics})));
+        ctx.slots.inject('settings.section', () => ctx.slots.register({
+          name:'settings.section', id:'dshm-swipe-close', order:59, locale:ns, label:() => t('title')
+        }, () => h(PerformanceSection,{metrics,t})));
       }
     };
   }
